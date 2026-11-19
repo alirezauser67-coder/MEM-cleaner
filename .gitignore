@@ -1,0 +1,7 @@
+/target
+/bin
+*.pdb
+*.ilk
+*.exp
+*.lib
+.DS_Store
