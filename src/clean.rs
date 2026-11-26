@@ -7,15 +7,16 @@ use crate::ffi::{
     GetLogicalDrives, GetTokenInformation, LookupPrivilegeValueW, NtSetSystemInformation,
     OpenProcessToken, RtlGetVersion, TokenElevation, FALSE, FILE_ATTRIBUTE_NORMAL, FILE_READ_ATTRIBUTES,
     FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_FLAG_WRITE_THROUGH, GENERIC_WRITE,
-    INVALID_HANDLE_VALUE, LUID, LUID_AND_ATTRIBUTES, MB_ICONERROR, MB_YESNO,
-    MEMORY_COMBINE_INFORMATION_EX, MessageBoxW, OPEN_EXISTING, RTL_OSVERSIONINFOW, SE_PRIVILEGE_ENABLED,
-    ShellExecuteW, SW_SHOWNORMAL, IDYES,
+    INVALID_HANDLE_VALUE, LUID, LUID_AND_ATTRIBUTES,
+    MEMORY_COMBINE_INFORMATION_EX, OPEN_EXISTING, RTL_OSVERSIONINFOW, SE_PRIVILEGE_ENABLED,
+    ShellExecuteW, SW_SHOWNORMAL,
     SYSTEM_FILECACHE_INFORMATION, SystemCombinePhysicalMemoryInformation,
     SystemFileCacheInformationEx, SystemMemoryListInformation, SystemRegistryReconciliationInformation,
     TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES, TOKEN_QUERY,
     MemoryEmptyWorkingSets, MemoryFlushModifiedList, MemoryPurgeLowPriorityStandbyList,
     MemoryPurgeStandbyList,
 };
+use crate::cpu;
 use crate::memory::{get_memory_info, MemoryInfo};
 use crate::util::{format_bytes, to_wide};
 
@@ -189,39 +190,32 @@ pub fn is_elevated() -> bool {
     }
 }
 
-/// Ensure the application runs elevated.  When it does not, show an explicit
-/// error and offer to restart through the UAC "runas" verb.
+/// Ensure the GUI runs elevated. When it does not, relaunch it through the
+/// UAC "runas" verb immediately - no extra confirmation dialog in the app.
+/// Only Windows' own UAC prompt is shown.
 pub fn require_admin() -> bool {
     if is_elevated() {
         return true;
     }
 
-    unsafe {
-        let caption = to_wide("Mem Reduct");
-        let text = to_wide(
-            "Mem Reduct requires administrator privileges to manage system memory.\r\n\r\n\
-             Restart as administrator?",
-        );
-        let answer = MessageBoxW(
-            0,
-            text.as_ptr(),
-            caption.as_ptr(),
-            MB_ICONERROR | MB_YESNO,
-        );
-
-        if answer == IDYES {
-            if let Ok(exe) = std::env::current_exe() {
-                let operation = to_wide("runas");
-                let file = to_wide(&exe.to_string_lossy());
-                ShellExecuteW(
-                    0,
-                    operation.as_ptr(),
-                    file.as_ptr(),
-                    std::ptr::null(),
-                    std::ptr::null(),
-                    SW_SHOWNORMAL,
-                );
-            }
+    if let Ok(exe) = std::env::current_exe() {
+        let arguments: Vec<String> = std::env::args().skip(1).collect();
+        let operation = to_wide("runas");
+        let file = to_wide(&exe.to_string_lossy());
+        let parameters = to_wide(&arguments.join(" "));
+        unsafe {
+            ShellExecuteW(
+                0,
+                operation.as_ptr(),
+                file.as_ptr(),
+                if arguments.is_empty() {
+                    std::ptr::null()
+                } else {
+                    parameters.as_ptr()
+                },
+                std::ptr::null(),
+                SW_SHOWNORMAL,
+            );
         }
     }
 
@@ -297,25 +291,42 @@ pub fn flush_volume_cache() -> i32 {
 // ---------------------------------------------------------------------------
 
 /// Perform the selected cleaning operations and return detailed results.
-pub fn clean_memory(mask: u32, source: CleanSource) -> CleanResult {
+pub fn clean_memory(mask: u32, source: CleanSource, excludes: &[String]) -> CleanResult {
     enable_privileges();
 
     let before = get_memory_info().used_bytes;
     let mut steps: Vec<CleanStep> = Vec::new();
 
     unsafe {
-        // Working set (vista+)
+        // Working set (vista+). With exclusions, trim each process
+        // individually instead of emptying every working set at once.
         if mask & REDUCT_WORKINGSET != 0 {
-            let mut command: i32 = MemoryEmptyWorkingSets;
-            let status = NtSetSystemInformation(
-                SystemMemoryListInformation,
-                &mut command as *mut _ as *mut c_void,
-                std::mem::size_of::<i32>() as u32,
-            );
-            steps.push(CleanStep {
-                name: "MemoryEmptyWorkingSets",
-                status,
-            });
+            if excludes.is_empty() {
+                let mut command: i32 = MemoryEmptyWorkingSets;
+                let status = NtSetSystemInformation(
+                    SystemMemoryListInformation,
+                    &mut command as *mut _ as *mut c_void,
+                    std::mem::size_of::<i32>() as u32,
+                );
+                steps.push(CleanStep {
+                    name: "MemoryEmptyWorkingSets",
+                    status,
+                });
+            } else {
+                let mut trimmed = 0usize;
+                for (pid, name) in cpu::enumerate_names() {
+                    if excludes.iter().any(|ex| ex.eq_ignore_ascii_case(&name)) {
+                        continue;
+                    }
+                    if cpu::trim_working_set(pid).is_ok() {
+                        trimmed += 1;
+                    }
+                }
+                steps.push(CleanStep {
+                    name: "EmptyWorkingSet (per-process)",
+                    status: if trimmed > 0 { 0 } else { -1 },
+                });
+            }
         }
 
         // System file cache

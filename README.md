@@ -1,25 +1,45 @@
 # Mem Reduct (Rust port)
 
 A Rust rewrite of [henrypp/memreduct](https://github.com/henrypp/memreduct)
-with a modern dark dashboard and GPU monitoring (inspired by `script.py`).
+with a modern dark dashboard, GPU monitoring, a process manager and a
+RAMMap-style memory list view.
 
-## What's new in v0.2
+## What's new in v0.3
 
-- **No more "Not Responding"** — memory cleaning, GPU polling and process
-  details all run on background threads. The UI keeps painting and responding
-  the whole time.
-- **Full dark UI** built with `egui`, using the palette from `script.py`:
-  header with live badge, six stat cards, mini stats, history sparklines and
-  two side-by-side panels.
-- **GPU monitor**:
-  - `nvidia-smi` queries VRAM, load, temperature, power, fan and clocks
-  - per-process VRAM / GPU usage from Windows performance counters
-  - search, sortable columns, status badges, End Process and Details
-  - pause / refresh controls and history graphs
-- **Memory cleaner**: one-click clean, full clean, auto-clean by threshold
-  and/or interval, editable warning/danger levels and tray behaviour.
-- **System tray** icon with colour-coded memory level; left-click cleans,
-  right-click opens a menu.
+Everything lives on a single **Overview** dashboard now:
+
+- **CPU / process manager** (System Informer / Process Explorer style)
+  - sortable, searchable process table: PID, parent PID, name, CPU %, working
+    set, private bytes, threads, handles and priority class
+  - per-process CPU is sampled every second and normalised by core count, plus
+    a per-core load strip (PerfWindow style) and a CPU history sparkline
+  - a resizable **Full view** window for the whole process list
+  - actions: End process (with confirmation), Suspend, Resume, set priority
+    class, processor affinity, per-process working-set trim and a PowerShell
+    details dialog
+  - **Efficiency mode / Low I/O priority** with a preview dialog that shows the
+    exact before → after values before anything is applied; Restore reverts them
+  - **Exclude** keeps a process out of future working-set trims (WinMemClean
+    style)
+- **RAMMap-style panel**
+  - live page counts / sizes for zeroed, free, standby, modified, modified
+    no-write, modified pagefile and bad pages, plus standby priorities 0-7,
+    each with a plain-language hover tooltip
+  - one-click **Purge standby list** and **Purge low-priority standby**, plus
+    empty working sets, flush modified list, flush system file cache and
+    flush volume cache
+  - **Smart clean** only purges the areas that are actually large, avoiding
+    needless freezes
+  - the same Native API calls as the memory cleaner are used, so purges run
+    through the background worker and never freeze the UI
+- **One-click "Clean cache + memory"** from the header or RAMMap panel, plus
+  auto-purge of cold standby pages when they exceed a configurable size
+- **Stat cards with tooltips**, battery card when present, and an uptime /
+  poll-status footer (PerfWindow style). Cards for missing hardware are hidden.
+
+v0.2 is still included: non-blocking background workers, the full dark egui
+theme, history graphs and NVIDIA GPU monitoring (`nvidia-smi` plus per-process
+counters).
 
 ## Original behaviour preserved
 
@@ -34,17 +54,15 @@ as the C application:
 - volume cache flushing for the modified file cache
 - the same INI keys and file locations (portable or `%APPDATA%`)
 
-The GUI **requires administrator privileges**. When launched without them it
-shows an error and offers to restart through UAC.
+The GUI **runs as administrator by default**: if launched unelevated it silently
+relaunches itself through UAC (only Windows' own prompt appears, no in-app
+dialog). Monitoring commands work without elevation, but purges need it.
 
 ## Requirements
 
-- Windows 7 SP1 or newer, 64-bit
+- Windows 7 SP1 or newer, 64-bit (efficiency mode needs Windows 10 1809+)
 - Rust with MSVC toolchain
 - NVIDIA driver with `nvidia-smi` for GPU stats (the app still works without it)
-- For crates.io downloads, `.cargo/config.toml` points cargo at the local
-  proxy `http://127.0.0.1:10808`. Dependencies are already vendored in the
-  cargo cache; remove/edit that file if you use a different proxy.
 
 ## Build
 
@@ -59,13 +77,17 @@ Output: `target\release\memreduct.exe` (also copied to `bin\` by `build.bat`).
 ## Usage
 
 ```text
-memreduct                  Launch the dashboard (admin required)
-memreduct status           Print memory and GPU stats
-memreduct clean            Clean default regions
-memreduct clean --full     Clean every region
-memreduct clean --mask FF  Clean a custom mask
-memreduct monitor          CLI monitor with auto-clean
-memreduct help             Help
+memreduct                    Launch the dashboard (admin required)
+memreduct status             Print memory and GPU stats
+memreduct clean              Clean default regions
+memreduct clean --full       Clean every region
+memreduct clean --mask FF    Clean a custom mask
+memreduct monitor            CLI monitor with auto-clean
+memreduct processes --top 20 Top processes by CPU usage
+memreduct rammap             Memory list breakdown (RAMMap style)
+memreduct purge standby      Purge one list: working, modified, standby,
+                             low, cache, volume, all
+memreduct help               Help
 ```
 
 The original `-clean` and `-clean:full` switches are also accepted.

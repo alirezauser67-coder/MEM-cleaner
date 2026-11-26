@@ -12,12 +12,18 @@ use egui::{
     TextEdit, Ui, Vec2, ViewportBuilder, Window,
 };
 
-use crate::clean::{clean_memory, CleanResult, CleanSource, REDUCT_MASK_ALL};
+use crate::clean::{
+    clean_memory, CleanResult, CleanSource, REDUCT_COMBINEMEMORYLISTS, REDUCT_MASK_ALL,
+    REDUCT_MODIFIEDFILECACHE, REDUCT_MODIFIEDLIST, REDUCT_REGISTRYCACHE, REDUCT_STANDBYLIST,
+    REDUCT_STANDBYPRIORITY0LIST, REDUCT_SYSTEMFILECACHE, REDUCT_WORKINGSET,
+};
 use crate::config::Config;
+use crate::cpu::{self, CpuCollector, CpuSnapshot, PRIORITY_CLASSES};
 use crate::gpu::{end_process, collect, GpuSnapshot};
 use crate::memory::{get_memory_info, MemoryInfo};
+use crate::rammap::{self, RamSnapshot, PURGE_ACTIONS};
 use crate::tray::{spawn as spawn_tray, TrayCmd, TrayUpdate};
-use crate::util::{format_bytes, to_wide, unix_seconds};
+use crate::util::{format_bytes, to_wide, unix_seconds, uptime_string};
 
 const HISTORY: usize = 60;
 
@@ -53,6 +59,35 @@ enum SortCol {
     Gpu,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProcSort {
+    Pid,
+    Parent,
+    Name,
+    Cpu,
+    WorkingSet,
+    Private,
+    Threads,
+    Handles,
+    Priority,
+}
+
+struct ActionResult {
+    ok: bool,
+    message: String,
+}
+
+#[derive(Clone, Copy)]
+enum ProcessAction {
+    Terminate,
+    Suspend,
+    Resume,
+    Priority(u32),
+    Affinity(usize),
+    Efficiency(cpu::EfficiencyConfig),
+    Trim,
+}
+
 // ---------------------------------------------------------------------------
 // Worker threads
 // ---------------------------------------------------------------------------
@@ -62,6 +97,8 @@ fn spawn_workers(
     details_tx: Sender<(u32, String)>,
 ) -> (
     Receiver<GpuSnapshot>,
+    Receiver<CpuSnapshot>,
+    Receiver<RamSnapshot>,
     Receiver<CleanResult>,
     Sender<CleanReq>,
     Arc<AtomicBool>,
@@ -81,15 +118,46 @@ fn spawn_workers(
         }
     });
 
+    // CPU / process sampler. The collector is stateful: the first sample only
+    // primes per-process times and subsequent samples produce CPU deltas.
+    let (cpu_tx, cpu_rx) = channel();
+    let cpu_stop = stop.clone();
+    thread::spawn(move || {
+        let mut collector = CpuCollector::new();
+        let _ = collector.collect();
+        while !cpu_stop.load(Ordering::Relaxed) {
+            thread::sleep(Duration::from_millis(1000));
+            let snapshot = collector.collect();
+            if cpu_tx.send(snapshot).is_err() {
+                break;
+            }
+        }
+    });
+
+    // RAMMap-style memory list sampler (NtQuerySystemInformation only).
+    let (ram_tx, ram_rx) = channel();
+    let ram_stop = stop.clone();
+    thread::spawn(move || {
+        while !ram_stop.load(Ordering::Relaxed) {
+            let snapshot = rammap::collect();
+            if ram_tx.send(snapshot).is_err() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(1500));
+        }
+    });
+
     // Cleanup worker - the UI thread never runs NtSetSystemInformation.
     let (clean_tx, clean_rx): (Sender<CleanReq>, Receiver<CleanReq>) = channel();
     let (result_tx, result_rx) = channel();
     let clean_stop = stop.clone();
+    let clean_config = config.clone();
     thread::spawn(move || {
         while !clean_stop.load(Ordering::Relaxed) {
             match clean_rx.recv_timeout(Duration::from_millis(200)) {
                 Ok(req) => {
-                    let result = clean_memory(req.mask, req.source);
+                    let excludes = clean_config.lock().unwrap().clean_excludes();
+                    let result = clean_memory(req.mask, req.source, &excludes);
                     if result_tx.send(result).is_err() {
                         break;
                     }
@@ -124,8 +192,25 @@ fn spawn_workers(
                 || (interval_enabled
                     && elapsed >= auto_config.lock().unwrap().auto_interval() as u64 * 60);
 
-            if due {
-                let mask = auto_config.lock().unwrap().effective_auto_mask();
+            // WinMemClean-style policy: purge cold standby pages when the
+            // priority-0 list alone exceeds the configured size.
+            let (standby_enabled, standby_threshold) = {
+                let cfg = auto_config.lock().unwrap();
+                (cfg.auto_standby_enable(), cfg.auto_standby_threshold_mb())
+            };
+            let standby_due = if standby_enabled && elapsed >= 30 {
+                let lists = rammap::collect();
+                lists.available && lists.bytes(lists.standby_priority[0]) >= standby_threshold as f64
+            } else {
+                false
+            };
+
+            if due || standby_due {
+                let mask = if standby_due && !due {
+                    REDUCT_STANDBYPRIORITY0LIST
+                } else {
+                    auto_config.lock().unwrap().effective_auto_mask()
+                };
                 if auto_tx
                     .send(CleanReq {
                         mask,
@@ -144,7 +229,7 @@ fn spawn_workers(
 
     // Process details are fetched on demand, never on the UI thread.
     let _ = details_tx; // kept alive by the caller
-    (gpu_rx, result_rx, clean_tx, stop)
+    (gpu_rx, cpu_rx, ram_rx, result_rx, clean_tx, stop)
 }
 
 // ---------------------------------------------------------------------------
@@ -159,16 +244,36 @@ pub struct MemReductApp {
     tray_updates: Sender<TrayUpdate>,
     tray_cmds: Receiver<TrayCmd>,
     gpu_rx: Receiver<GpuSnapshot>,
+    cpu_rx: Receiver<CpuSnapshot>,
+    ram_rx: Receiver<RamSnapshot>,
     result_rx: Receiver<CleanResult>,
     details_rx: Receiver<(u32, String)>,
+    action_tx: Sender<ActionResult>,
+    action_rx: Receiver<ActionResult>,
 
     memory: MemoryInfo,
     gpu: GpuSnapshot,
+    cpu: CpuSnapshot,
+    ram: RamSnapshot,
     mem_history: VecDeque<f64>,
     gpu_history: VecDeque<f64>,
     vram_history: VecDeque<f64>,
+    cpu_history: VecDeque<f64>,
     last_result: Option<CleanResult>,
     toast: Option<(String, Instant)>,
+
+    proc_search: String,
+    proc_sort: ProcSort,
+    proc_sort_desc: bool,
+    cpu_selected_pid: Option<u32>,
+    cpu_confirm_end: Option<u32>,
+    process_full_view: bool,
+    efficiency_target: Option<u32>,
+    efficiency_before: Option<cpu::EfficiencyState>,
+    efficiency_set_power: bool,
+    efficiency_power_on: bool,
+    efficiency_set_io: bool,
+    efficiency_io_low: bool,
 
     search: String,
     sort_col: SortCol,
@@ -185,6 +290,9 @@ pub struct MemReductApp {
     interval_enable: bool,
     interval: u32,
     allow_freezes: bool,
+    auto_standby: bool,
+    standby_threshold: u32,
+    exclude_names: Vec<String>,
     balloon: bool,
     sound: bool,
     warning: u32,
@@ -196,7 +304,9 @@ pub struct MemReductApp {
 impl MemReductApp {
     fn new(config: Arc<Mutex<Config>>) -> Self {
         let (details_tx, details_rx) = channel();
-        let (gpu_rx, result_rx, clean_tx, stop) = spawn_workers(config.clone(), details_tx.clone());
+        let (gpu_rx, cpu_rx, ram_rx, result_rx, clean_tx, stop) =
+            spawn_workers(config.clone(), details_tx.clone());
+        let (action_tx, action_rx) = channel();
 
         let (tray_updates, tray_update_rx) = channel();
         let (tray_cmd_tx, tray_cmds) = channel();
@@ -210,6 +320,9 @@ impl MemReductApp {
                 cfg.interval_enable(),
                 cfg.auto_interval(),
                 cfg.get_bool("IsAllowStandbyListCleanup", false),
+                cfg.auto_standby_enable(),
+                cfg.auto_standby_threshold_mb(),
+                cfg.clean_excludes(),
                 cfg.get_bool("BalloonCleanResults", true),
                 cfg.get_bool("IsNotificationsSound", true),
                 cfg.warning_level(),
@@ -224,15 +337,34 @@ impl MemReductApp {
             tray_updates,
             tray_cmds,
             gpu_rx,
+            cpu_rx,
+            ram_rx,
             result_rx,
             details_rx,
+            action_tx,
+            action_rx,
             memory: get_memory_info(),
             gpu: GpuSnapshot::default(),
+            cpu: CpuSnapshot::default(),
+            ram: RamSnapshot::default(),
             mem_history: VecDeque::new(),
             gpu_history: VecDeque::new(),
             vram_history: VecDeque::new(),
+            cpu_history: VecDeque::new(),
             last_result: None,
             toast: None,
+            proc_search: String::new(),
+            proc_sort: ProcSort::Cpu,
+            proc_sort_desc: true,
+            cpu_selected_pid: None,
+            cpu_confirm_end: None,
+            process_full_view: false,
+            efficiency_target: None,
+            efficiency_before: None,
+            efficiency_set_power: true,
+            efficiency_power_on: true,
+            efficiency_set_io: true,
+            efficiency_io_low: true,
             search: String::new(),
             sort_col: SortCol::Vram,
             sort_desc: true,
@@ -247,10 +379,13 @@ impl MemReductApp {
             interval_enable: settings.2,
             interval: settings.3,
             allow_freezes: settings.4,
-            balloon: settings.5,
-            sound: settings.6,
-            warning: settings.7,
-            danger: settings.8,
+            auto_standby: settings.5,
+            standby_threshold: settings.6,
+            exclude_names: settings.7,
+            balloon: settings.8,
+            sound: settings.9,
+            warning: settings.10,
+            danger: settings.11,
             next_update: Instant::now(),
         }
     }
@@ -262,6 +397,9 @@ impl MemReductApp {
         cfg.set_bool("AutoreductIntervalEnable", self.interval_enable);
         cfg.set_u32("AutoreductIntervalValue", self.interval);
         cfg.set_bool("IsAllowStandbyListCleanup", self.allow_freezes);
+        cfg.set_bool("AutoStandbyEnable", self.auto_standby);
+        cfg.set_u32("AutoStandbyThresholdMB", self.standby_threshold);
+        cfg.set_clean_excludes(&self.exclude_names);
         cfg.set_bool("BalloonCleanResults", self.balloon);
         cfg.set_bool("IsNotificationsSound", self.sound);
         cfg.set_u32("TrayLevelWarning", self.warning);
@@ -269,13 +407,9 @@ impl MemReductApp {
         let _ = cfg.save();
     }
 
-    fn request_clean(&mut self, all: bool) {
-        let mask = if all {
-            REDUCT_MASK_ALL
-        } else {
-            self.config.lock().unwrap().reduct_mask()
-        };
-        if self.clean_tx
+    fn request_clean_mask(&mut self, mask: u32) {
+        if self
+            .clean_tx
             .send(CleanReq {
                 mask,
                 source: CleanSource::Manual,
@@ -287,6 +421,128 @@ impl MemReductApp {
         }
     }
 
+    fn request_clean(&mut self, all: bool) {
+        let mask = if all {
+            REDUCT_MASK_ALL
+        } else {
+            self.config.lock().unwrap().reduct_mask()
+        };
+        self.request_clean_mask(mask);
+    }
+
+    /// Fetch process details in the background (shared by both process tables).
+    fn request_details(&mut self, pid: u32) {
+        self.detail_pid = Some(pid);
+        self.detail_text = "Loading...".to_string();
+        let tx = self.details_tx.clone();
+        thread::spawn(move || {
+            let script = format!(
+                "Get-Process -Id {} -ErrorAction SilentlyContinue | Format-List *",
+                pid
+            );
+            let text = std::process::Command::new("powershell")
+                .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &script])
+                .output()
+                .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+                .unwrap_or_else(|_| "Unable to query process".to_string());
+            let _ = tx.send((pid, text));
+        });
+    }
+
+    /// Run a process control action off the UI thread and report the outcome.
+    fn spawn_action(&self, pid: u32, action: ProcessAction) {
+        let tx = self.action_tx.clone();
+        thread::spawn(move || {
+            let outcome = match action {
+                ProcessAction::Terminate => {
+                    cpu::terminate(pid).map(|_| format!("Terminated PID {}", pid))
+                }
+                ProcessAction::Suspend => {
+                    cpu::suspend(pid).map(|_| format!("Suspended PID {}", pid))
+                }
+                ProcessAction::Resume => cpu::resume(pid).map(|_| format!("Resumed PID {}", pid)),
+                ProcessAction::Priority(class) => cpu::set_priority(pid, class)
+                    .map(|_| format!("Priority of PID {} set to {}", pid, cpu::priority_name(class))),
+                ProcessAction::Affinity(mask) => cpu::set_affinity(pid, mask)
+                    .map(|_| format!("Affinity of PID {} updated", pid)),
+                ProcessAction::Efficiency(config) => cpu::apply_efficiency(pid, config)
+                    .map(|changes| format!("PID {}: {}", pid, changes)),
+                ProcessAction::Trim => {
+                    cpu::trim_working_set(pid).map(|_| format!("Trimmed working set of PID {}", pid))
+                }
+            };
+            let _ = tx.send(ActionResult {
+                ok: outcome.is_ok(),
+                message: outcome.unwrap_or_else(|error| error),
+            });
+        });
+    }
+
+    /// Open the efficiency preview dialog for the selected process.
+    fn open_efficiency(&mut self, restore: bool) {
+        let Some(pid) = self.cpu_selected_pid else {
+            self.toast = Some(("Select a process first".to_string(), Instant::now()));
+            return;
+        };
+        self.efficiency_before = cpu::query_efficiency(pid);
+        self.efficiency_target = Some(pid);
+        self.efficiency_set_power = true;
+        self.efficiency_set_io = true;
+        self.efficiency_power_on = !restore;
+        self.efficiency_io_low = !restore;
+    }
+
+    /// Add / remove the selected process from working-set trim exclusions.
+    fn toggle_exclude(&mut self) {
+        let Some(pid) = self.cpu_selected_pid else {
+            self.toast = Some(("Select a process first".to_string(), Instant::now()));
+            return;
+        };
+        let Some(name) = self
+            .cpu
+            .processes
+            .iter()
+            .find(|p| p.pid == pid)
+            .map(|p| p.name.clone())
+        else {
+            return;
+        };
+        let message = if let Some(index) = self
+            .exclude_names
+            .iter()
+            .position(|ex| ex.eq_ignore_ascii_case(&name))
+        {
+            self.exclude_names.remove(index);
+            format!("{} included in future cleans", name)
+        } else {
+            self.exclude_names.push(name.clone());
+            format!("{} excluded from working-set trims", name)
+        };
+        self.save_settings();
+        self.toast = Some((message, Instant::now()));
+    }
+
+    /// Clean only the areas that are actually large right now. This avoids
+    /// needless standby purges (and their freezes) when there is little cache.
+    fn smart_clean(&mut self) {
+        let ram = &self.ram;
+        let mut mask = REDUCT_WORKINGSET
+            | REDUCT_SYSTEMFILECACHE
+            | REDUCT_MODIFIEDFILECACHE
+            | REDUCT_REGISTRYCACHE
+            | REDUCT_COMBINEMEMORYLISTS;
+        if ram.bytes(ram.standby()) >= 512.0 {
+            mask |= REDUCT_STANDBYLIST;
+        }
+        if ram.bytes(ram.standby_priority[0]) >= 64.0 {
+            mask |= REDUCT_STANDBYPRIORITY0LIST;
+        }
+        if ram.bytes(ram.modified) >= 64.0 {
+            mask |= REDUCT_MODIFIEDLIST;
+        }
+        self.request_clean_mask(mask);
+    }
+
     fn poll_channels(&mut self) {
         while let Ok(snap) = self.gpu_rx.try_recv() {
             if !self.paused {
@@ -294,6 +550,17 @@ impl MemReductApp {
                 push(&mut self.gpu_history, self.gpu.stats.load, HISTORY);
                 push(&mut self.vram_history, self.gpu.stats.used_mb, HISTORY);
             }
+        }
+
+        while let Ok(snap) = self.cpu_rx.try_recv() {
+            if !self.paused {
+                self.cpu = snap;
+                push(&mut self.cpu_history, self.cpu.total, HISTORY);
+            }
+        }
+
+        while let Ok(snap) = self.ram_rx.try_recv() {
+            self.ram = snap;
         }
 
         while let Ok(result) = self.result_rx.try_recv() {
@@ -323,6 +590,15 @@ impl MemReductApp {
             if self.detail_pid == Some(pid) {
                 self.detail_text = text;
             }
+        }
+
+        while let Ok(result) = self.action_rx.try_recv() {
+            let message = if result.ok {
+                result.message
+            } else {
+                format!("Error: {}", result.message)
+            };
+            self.toast = Some((message, Instant::now()));
         }
 
         if Instant::now() >= self.next_update {
@@ -381,7 +657,15 @@ fn tray_tip(mem: &MemoryInfo) -> String {
     )
 }
 
-fn card(ui: &mut Ui, title: &str, value: &str, accent: (u8, u8, u8), width: f32, height: f32) {
+fn card(
+    ui: &mut Ui,
+    title: &str,
+    value: &str,
+    accent: (u8, u8, u8),
+    width: f32,
+    height: f32,
+    tip: &'static str,
+) {
     ui.allocate_ui_with_layout(
         Vec2::new(width, height),
         Layout::top_down(egui::Align::LEFT),
@@ -394,10 +678,22 @@ fn card(ui: &mut Ui, title: &str, value: &str, accent: (u8, u8, u8), width: f32,
                 .show(ui, |ui| {
                     ui.label(RichText::new(title).color(col(MUTED)).size(11.0).strong());
                     ui.add_space(4.0);
-                    ui.label(RichText::new(value).color(col(accent)).size(19.0).strong());
+                    ui.label(RichText::new(value).color(col(accent)).size(19.0).strong())
+                        .on_hover_text(tip);
                 });
         },
     );
+}
+
+fn power_status() -> Option<crate::ffi::SYSTEM_POWER_STATUS> {
+    let mut status = crate::ffi::SYSTEM_POWER_STATUS::default();
+    if unsafe { crate::ffi::GetSystemPowerStatus(&mut status) } == 0
+        || status.BatteryLifePercent == 255
+    {
+        None
+    } else {
+        Some(status)
+    }
 }
 
 fn sparkline(ui: &mut Ui, values: &VecDeque<f64>, accent: (u8, u8, u8), height: f32) {
@@ -433,6 +729,10 @@ fn header(app: &mut MemReductApp, ui: &mut Ui) {
         ui.add_space(12.0);
         ui.label(RichText::new(gpu_name).size(11.0).color(col(MUTED)));
         ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui.add(colored_button("Clean cache + memory", GREEN)).clicked() {
+                app.request_clean_mask(REDUCT_MASK_ALL);
+            }
+            ui.add_space(10.0);
             let (text, color) = if app.paused {
                 ("● PAUSED", col(ORANGE))
             } else {
@@ -447,8 +747,16 @@ fn header(app: &mut MemReductApp, ui: &mut Ui) {
 fn cards(app: &MemReductApp, ui: &mut Ui) {
     let mem = &app.memory;
     let stats = &app.gpu.stats;
-    let width = (ui.available_width() - 5.0 * 10.0) / 6.0;
-    let width = width.max(150.0);
+    let battery = power_status();
+    // Hide cards whose hardware is absent instead of showing a row of dashes.
+    let mut count = 4usize;
+    if stats.available {
+        count += 4;
+    }
+    if battery.is_some() {
+        count += 1;
+    }
+    let width = ((ui.available_width() - (count - 1) as f32 * 10.0) / count as f32).max(150.0);
 
     ui.horizontal_wrapped(|ui| {
         card(
@@ -458,6 +766,7 @@ fn cards(app: &MemReductApp, ui: &mut Ui) {
             CYAN,
             width,
             82.0,
+            "RAM in use by processes and Windows",
         );
         card(
             ui,
@@ -466,6 +775,25 @@ fn cards(app: &MemReductApp, ui: &mut Ui) {
             BLUE,
             width,
             82.0,
+            "File cache kept in RAM to speed up disk access",
+        );
+        card(
+            ui,
+            "CPU LOAD",
+            &format!("{:.0}%", app.cpu.total),
+            GREEN,
+            width,
+            82.0,
+            "Total processor usage across all logical cores",
+        );
+        card(
+            ui,
+            "STANDBY LIST",
+            &format_bytes(app.ram.standby() * app.ram.page_size),
+            PURPLE,
+            width,
+            82.0,
+            "Cached file pages Windows can discard under memory pressure",
         );
         if stats.available {
             card(
@@ -475,9 +803,26 @@ fn cards(app: &MemReductApp, ui: &mut Ui) {
                 PURPLE,
                 width,
                 82.0,
+                "Dedicated video memory used / installed",
             );
-            card(ui, "GPU LOAD", &format!("{:.0}%", stats.load), GREEN, width, 82.0);
-            card(ui, "TEMPERATURE", &format!("{:.0}°C", stats.temp), ORANGE, width, 82.0);
+            card(
+                ui,
+                "GPU LOAD",
+                &format!("{:.0}%", stats.load),
+                GREEN,
+                width,
+                82.0,
+                "Current GPU utilisation",
+            );
+            card(
+                ui,
+                "TEMPERATURE",
+                &format!("{:.0}°C", stats.temp),
+                ORANGE,
+                width,
+                82.0,
+                "GPU core temperature",
+            );
             card(
                 ui,
                 "POWER",
@@ -485,12 +830,24 @@ fn cards(app: &MemReductApp, ui: &mut Ui) {
                 RED,
                 width,
                 82.0,
+                "GPU power draw versus its configured limit",
             );
-        } else {
-            card(ui, "VRAM", "--", PURPLE, width, 82.0);
-            card(ui, "GPU LOAD", "--", GREEN, width, 82.0);
-            card(ui, "TEMPERATURE", "--", ORANGE, width, 82.0);
-            card(ui, "POWER", "--", RED, width, 82.0);
+        }
+        if let Some(status) = battery {
+            let text = format!(
+                "{}%{}",
+                status.BatteryLifePercent,
+                if status.ACLineStatus != 0 { " charging" } else { "" }
+            );
+            card(
+                ui,
+                "BATTERY",
+                &text,
+                ORANGE,
+                width,
+                82.0,
+                "Battery charge level and charging state",
+            );
         }
     });
     ui.add_space(6.0);
@@ -550,6 +907,18 @@ fn memory_panel(app: &mut MemReductApp, ui: &mut Ui) {
                 if ui.add(colored_button("Clean all regions", PURPLE)).clicked() {
                     app.request_clean(true);
                 }
+                if ui.add(colored_button("Smart clean", CYAN))
+                    .on_hover_text("Clean only the areas that are actually large right now")
+                    .clicked()
+                {
+                    app.smart_clean();
+                }
+                if ui.add(colored_button("Purge standby", BLUE)).clicked() {
+                    app.request_clean_mask(REDUCT_STANDBYLIST);
+                }
+                if ui.add(colored_button("Purge low-prio", ORANGE)).clicked() {
+                    app.request_clean_mask(REDUCT_STANDBYPRIORITY0LIST);
+                }
                 if app.cleaning {
                     ui.label(RichText::new("working...").color(col(ORANGE)));
                 }
@@ -575,10 +944,35 @@ fn memory_panel(app: &mut MemReductApp, ui: &mut Ui) {
             ui.checkbox(&mut app.interval_enable, "Auto-clean every interval");
             ui.add(egui::Slider::new(&mut app.interval, 1..=1440).text("Interval (min)"));
             ui.checkbox(&mut app.allow_freezes, "Allow standby / modified lists");
+            ui.checkbox(
+                &mut app.auto_standby,
+                "Auto-purge cold standby when large",
+            );
+            ui.add(
+                egui::Slider::new(&mut app.standby_threshold, 16..=4096)
+                    .text("Cold standby MB"),
+            );
             ui.checkbox(&mut app.balloon, "Balloon clean results");
             ui.checkbox(&mut app.sound, "Notification sound");
             ui.add(egui::Slider::new(&mut app.warning, 0..=100).text("Warning level"));
             ui.add(egui::Slider::new(&mut app.danger, 0..=100).text("Danger level"));
+            if !app.exclude_names.is_empty() {
+                ui.add_space(8.0);
+                ui.label(
+                    RichText::new("EXCLUDED FROM WORKING-SET TRIM")
+                        .size(10.0)
+                        .strong()
+                        .color(col(MUTED)),
+                );
+                ui.horizontal_wrapped(|ui| {
+                    for name in app.exclude_names.clone() {
+                        if ui.add(colored_button(&format!("{} x", name), MUTED)).clicked() {
+                            app.exclude_names.retain(|n| !n.eq_ignore_ascii_case(&name));
+                            app.save_settings();
+                        }
+                    }
+                });
+            }
             ui.horizontal(|ui| {
                 if ui.add(colored_button("Apply settings", BLUE)).clicked() {
                     app.save_settings();
@@ -667,21 +1061,7 @@ fn gpu_panel(app: &mut MemReductApp, ui: &mut Ui) {
                 }
                 if ui.add(colored_button("Details", PURPLE)).clicked() {
                     if let Some(pid) = app.selected_pid {
-                        app.detail_pid = Some(pid);
-                        app.detail_text = "Loading...".to_string();
-                        let tx = app.details_tx.clone();
-                        thread::spawn(move || {
-                            let script = format!(
-                                "Get-Process -Id {} -ErrorAction SilentlyContinue | Format-List *",
-                                pid
-                            );
-                            let text = std::process::Command::new("powershell")
-                                .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &script])
-                                .output()
-                                .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
-                                .unwrap_or_else(|_| "Unable to query process".to_string());
-                            let _ = tx.send((pid, text));
-                        });
+                        app.request_details(pid);
                     } else {
                         app.toast = Some(("Select a process first".to_string(), Instant::now()));
                     }
@@ -770,6 +1150,443 @@ fn gpu_panel(app: &mut MemReductApp, ui: &mut Ui) {
         });
 }
 
+fn process_panel(app: &mut MemReductApp, ui: &mut Ui) {
+    Frame::NONE
+        .fill(col(CARD))
+        .stroke(Stroke::new(1.0, col(BORDER)))
+        .corner_radius(10.0)
+        .inner_margin(egui::Margin::same(16))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("PROCESS MANAGER")
+                        .size(15.0)
+                        .strong()
+                        .color(col(CYAN)),
+                );
+                ui.label(
+                    RichText::new(format!(
+                        "CPU {:.1}%  ·  {} cores  ·  {} processes  ·  {}",
+                        app.cpu.total,
+                        app.cpu.core_count,
+                        app.cpu.processes.len(),
+                        app.cpu.updated
+                    ))
+                    .color(col(MUTED)),
+                );
+                if ui.add(colored_button("Full view", BLUE)).clicked() {
+                    app.process_full_view = true;
+                }
+            });
+            ui.separator();
+            process_content(app, ui, "cpu_processes_main", false);
+        });
+}
+
+/// Shared process table, used inline and in the resizable full-view window.
+fn process_content(app: &mut MemReductApp, ui: &mut Ui, grid_id: &'static str, fill: bool) {
+            ui.horizontal(|ui| {
+                ui.add(
+                    TextEdit::singleline(&mut app.proc_search)
+                        .hint_text("Search process or PID...")
+                        .desired_width(220.0),
+                );
+                if ui.add(colored_button("Refresh", BLUE)).clicked() {
+                    app.toast = Some(("Refreshing process data...".to_string(), Instant::now()));
+                }
+                let pause_text = if app.paused { "Resume" } else { "Pause" };
+                if ui.add(colored_button(pause_text, ORANGE)).clicked() {
+                    app.paused = !app.paused;
+                }
+            });
+            ui.add_space(6.0);
+            ui.label(RichText::new("CPU HISTORY").size(10.0).strong().color(col(MUTED)));
+            sparkline(ui, &app.cpu_history, CYAN, 40.0);
+
+            ui.add_space(6.0);
+            ui.label(RichText::new("PER CORE").size(10.0).strong().color(col(MUTED)));
+            ui.horizontal_wrapped(|ui| {
+                for (index, load) in app.cpu.core_loads.iter().enumerate() {
+                    let color = if *load >= 80.0 {
+                        col(RED)
+                    } else if *load >= 40.0 {
+                        col(ORANGE)
+                    } else {
+                        col(GREEN)
+                    };
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(66.0, 34.0),
+                        Layout::top_down(egui::Align::LEFT),
+                        |ui| {
+                            ui.label(
+                                RichText::new(format!("C{} {:.0}%", index, load))
+                                    .color(color)
+                                    .size(10.0),
+                            );
+                            ui.add(
+                                ProgressBar::new((*load / 100.0) as f32)
+                                    .desired_width(60.0)
+                                    .fill(color),
+                            );
+                        },
+                    );
+                }
+            });
+
+            ui.add_space(8.0);
+            let selected = app.cpu_selected_pid;
+            let affinity = app
+                .cpu
+                .processes
+                .iter()
+                .find(|p| Some(p.pid) == selected)
+                .map(|p| p.affinity)
+                .unwrap_or(0);
+            let core_count = app.cpu.core_count;
+            ui.horizontal(|ui| {
+                if ui.add(colored_button("End process", RED)).clicked() {
+                    match selected {
+                        Some(pid) => app.cpu_confirm_end = Some(pid),
+                        None => {
+                            app.toast = Some(("Select a process first".to_string(), Instant::now()))
+                        }
+                    }
+                }
+                if ui.add(colored_button("Suspend", ORANGE)).clicked() {
+                    if let Some(pid) = selected {
+                        app.spawn_action(pid, ProcessAction::Suspend);
+                    }
+                }
+                if ui.add(colored_button("Resume", GREEN)).clicked() {
+                    if let Some(pid) = selected {
+                        app.spawn_action(pid, ProcessAction::Resume);
+                    }
+                }
+                if ui.add(colored_button("Details", PURPLE)).clicked() {
+                    if let Some(pid) = selected {
+                        app.request_details(pid);
+                    }
+                }
+                if ui.add(colored_button("Efficiency", GREEN)).clicked() {
+                    app.open_efficiency(false);
+                }
+                if ui.add(colored_button("Restore", MUTED)).clicked() {
+                    app.open_efficiency(true);
+                }
+                if ui.add(colored_button("Trim WS", BLUE)).clicked() {
+                    if let Some(pid) = selected {
+                        app.spawn_action(pid, ProcessAction::Trim);
+                    }
+                }
+                if ui.add(colored_button("Exclude", ORANGE)).clicked() {
+                    app.toggle_exclude();
+                }
+                ui.menu_button("Priority", |ui| {
+                    for (name, class) in PRIORITY_CLASSES {
+                        if ui.button(*name).clicked() {
+                            if let Some(pid) = selected {
+                                app.spawn_action(pid, ProcessAction::Priority(*class));
+                            }
+                            ui.close();
+                        }
+                    }
+                });
+                ui.menu_button("Affinity", |ui| {
+                    if ui.button("All processors").clicked() {
+                        if let Some(pid) = selected {
+                            app.spawn_action(
+                                pid,
+                                ProcessAction::Affinity(cpu::all_cores_mask(core_count)),
+                            );
+                        }
+                        ui.close();
+                    }
+                    ui.separator();
+                    let limit = core_count.min(usize::BITS as usize);
+                    for core in 0..limit {
+                        let bit = 1usize << core;
+                        let mut enabled = affinity & bit != 0;
+                        if ui.checkbox(&mut enabled, format!("Core {}", core)).changed()
+                            && affinity != 0
+                        {
+                            if let Some(pid) = selected {
+                                let mask = if enabled {
+                                    affinity | bit
+                                } else {
+                                    affinity & !bit
+                                };
+                                app.spawn_action(pid, ProcessAction::Affinity(mask));
+                            }
+                        }
+                    }
+                });
+                match selected {
+                    Some(pid) => ui.label(
+                        RichText::new(format!("Selected PID {}", pid)).color(col(CYAN)),
+                    ),
+                    None => ui.label(RichText::new("No process selected").color(col(MUTED))),
+                };
+            });
+            ui.add_space(8.0);
+
+            // Owned rows keep the table independent of the snapshot receiver.
+            let query = app.proc_search.to_lowercase();
+            let mut rows: Vec<_> = app
+                .cpu
+                .processes
+                .iter()
+                .filter(|p| {
+                    query.is_empty()
+                        || p.name.to_lowercase().contains(&query)
+                        || p.pid.to_string().contains(&query)
+                })
+                .cloned()
+                .collect();
+            let sort_col = app.proc_sort;
+            let sort_desc = app.proc_sort_desc;
+            rows.sort_by(|a, b| {
+                let ordering = match sort_col {
+                    ProcSort::Pid => a.pid.cmp(&b.pid),
+                    ProcSort::Parent => a.parent_pid.cmp(&b.parent_pid),
+                    ProcSort::Name => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
+                    ProcSort::Cpu => a.cpu.partial_cmp(&b.cpu).unwrap_or(std::cmp::Ordering::Equal),
+                    ProcSort::WorkingSet => a
+                        .working_set_mb
+                        .partial_cmp(&b.working_set_mb)
+                        .unwrap_or(std::cmp::Ordering::Equal),
+                    ProcSort::Private => a
+                        .private_mb
+                        .partial_cmp(&b.private_mb)
+                        .unwrap_or(std::cmp::Ordering::Equal),
+                    ProcSort::Threads => a.threads.cmp(&b.threads),
+                    ProcSort::Handles => a.handles.cmp(&b.handles),
+                    ProcSort::Priority => a.priority.cmp(&b.priority),
+                };
+                if sort_desc {
+                    ordering.reverse()
+                } else {
+                    ordering
+                }
+            });
+
+            let mut area = ScrollArea::vertical();
+            if !fill {
+                area = area.max_height(620.0);
+            }
+            area.show(ui, |ui| {
+                Grid::new(grid_id)
+                    .num_columns(9)
+                    .striped(true)
+                    .min_col_width(62.0)
+                    .show(ui, |ui| {
+                        let headers = [
+                            ("PID", ProcSort::Pid),
+                            ("PPID", ProcSort::Parent),
+                            ("PROCESS", ProcSort::Name),
+                            ("CPU %", ProcSort::Cpu),
+                            ("WORKING SET", ProcSort::WorkingSet),
+                            ("PRIVATE", ProcSort::Private),
+                            ("THREADS", ProcSort::Threads),
+                            ("HANDLES", ProcSort::Handles),
+                            ("PRIORITY", ProcSort::Priority),
+                        ];
+                        for (label, column) in headers {
+                            let active = app.proc_sort == column;
+                            let arrow = if active {
+                                if app.proc_sort_desc { " ▼" } else { " ▲" }
+                            } else {
+                                ""
+                            };
+                            let response = ui.label(
+                                RichText::new(format!("{}{}", label, arrow))
+                                    .strong()
+                                    .color(if active { col(CYAN) } else { col(MUTED) }),
+                            );
+                            if response.clicked() {
+                                if app.proc_sort == column {
+                                    app.proc_sort_desc = !app.proc_sort_desc;
+                                } else {
+                                    app.proc_sort = column;
+                                    app.proc_sort_desc = true;
+                                }
+                            }
+                        }
+                        ui.end_row();
+
+                        for process in rows.iter() {
+                            let is_selected = app.cpu_selected_pid == Some(process.pid);
+                            let text_color = if is_selected { col(CYAN) } else { col(TEXT) };
+                            if ui.label(RichText::new(process.pid.to_string()).color(text_color)).clicked() {
+                                app.cpu_selected_pid = Some(process.pid);
+                            }
+                            ui.label(RichText::new(process.parent_pid.to_string()).color(col(MUTED)));
+                            if ui.label(RichText::new(&process.name).color(text_color)).clicked() {
+                                app.cpu_selected_pid = Some(process.pid);
+                            }
+                            let cpu_color = if process.cpu >= 50.0 {
+                                col(RED)
+                            } else if process.cpu >= 10.0 {
+                                col(ORANGE)
+                            } else {
+                                col(TEXT)
+                            };
+                            ui.label(RichText::new(format!("{:.2}", process.cpu)).color(cpu_color));
+                            ui.label(format!("{:.1} MB", process.working_set_mb));
+                            ui.label(format!("{:.1} MB", process.private_mb));
+                            ui.label(process.threads.to_string());
+                            ui.label(process.handles.to_string());
+                            ui.label(cpu::priority_name(process.priority));
+                            ui.end_row();
+                        }
+                    });
+            });
+}
+
+fn rammap_panel(app: &mut MemReductApp, ui: &mut Ui) {
+    Frame::NONE
+        .fill(col(CARD))
+        .stroke(Stroke::new(1.0, col(BORDER)))
+        .corner_radius(10.0)
+        .inner_margin(egui::Margin::same(16))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("RAMMAP — MEMORY LISTS")
+                        .size(15.0)
+                        .strong()
+                        .color(col(PURPLE)),
+                );
+                ui.label(
+                    RichText::new(format!(
+                        "Page size {} bytes  ·  updated {}",
+                        format_bytes(app.ram.page_size), app.ram.updated
+                    ))
+                    .color(col(MUTED)),
+                );
+            });
+            ui.separator();
+
+            if !app.ram.available {
+                ui.label(
+                    RichText::new("Memory list query failed - run as administrator.")
+                        .color(col(ORANGE)),
+                );
+            }
+
+            let ram = app.ram.clone();
+            let total = app.memory.total_bytes;
+            let rows = [
+                ("Zeroed page list", ram.zeroed, CYAN, "Pages wiped and ready for immediate reuse"),
+                ("Free page list", ram.free, GREEN, "Pages not assigned to any list yet"),
+                ("Standby list (cached files)", ram.standby(), BLUE, "File data cached in RAM; purging frees it but drops the cache"),
+                ("Modified list (dirty pages)", ram.modified, ORANGE, "Pages that must be written to disk before they can be freed"),
+                ("Modified no-write", ram.modified_no_write, PURPLE, "Dirty pages excluded from write-back"),
+                ("Modified pagefile", ram.modified_pagefile, RED, "Modified pages backed by the paging file"),
+                ("Repurposed since boot", ram.repurposed(), MUTED, "Cumulative count of standby pages repurposed since boot"),
+                ("Bad pages", ram.bad, RED, "Pages marked as defective by the memory controller"),
+            ];
+
+            Grid::new("ram_lists")
+                .num_columns(4)
+                .spacing([12.0, 6.0])
+                .show(ui, |ui| {
+                    for (label, pages, accent, tip) in rows {
+                        let bytes = pages * ram.page_size;
+                        let fraction = if total > 0 {
+                            (bytes as f64 / total as f64).clamp(0.0, 1.0) as f32
+                        } else {
+                            0.0
+                        };
+                        ui.label(RichText::new(label).color(col(TEXT)))
+                            .on_hover_text(tip);
+                        ui.label(RichText::new(format!("{} pages", pages)).color(col(MUTED)));
+                        ui.label(
+                            RichText::new(format!("{:.1} MB", ram.bytes(pages)))
+                                .color(col(accent))
+                                .strong(),
+                        );
+                        ui.add(
+                            ProgressBar::new(fraction)
+                                .desired_width(160.0)
+                                .fill(col(accent)),
+                        );
+                        ui.end_row();
+                    }
+                });
+
+            ui.add_space(10.0);
+            ui.label(RichText::new("STANDBY BY PRIORITY").size(10.0).strong().color(col(MUTED)));
+            ui.horizontal_wrapped(|ui| {
+                for (priority, pages) in ram.standby_priority.iter().enumerate() {
+                    ui.label(
+                        RichText::new(format!("P{} {:.0} MB", priority, ram.bytes(*pages)))
+                            .color(col(BLUE)),
+                    );
+                }
+            });
+            ui.add_space(10.0);
+            ui.label(
+                RichText::new("STANDBY CLEANUP")
+                    .size(11.0)
+                    .strong()
+                    .color(col(BLUE)),
+            );
+            ui.horizontal(|ui| {
+                if ui.add(colored_button("Purge standby list", BLUE)).clicked() {
+                    app.request_clean_mask(REDUCT_STANDBYLIST);
+                }
+                if ui.add(colored_button("Purge low-priority standby", ORANGE)).clicked() {
+                    app.request_clean_mask(REDUCT_STANDBYPRIORITY0LIST);
+                }
+                ui.label(
+                    RichText::new(format!(
+                        "Cached file pages: {:.0} MB",
+                        ram.bytes(ram.standby())
+                    ))
+                    .color(col(MUTED)),
+                );
+            });
+            ui.add_space(10.0);
+            ui.label(RichText::new("PURGE ACTIONS").size(11.0).strong().color(col(MUTED)));
+            ui.label(
+                RichText::new("These actions use the same Native API calls as the memory cleaner and need administrator rights.")
+                    .color(col(MUTED))
+                    .size(11.0),
+            );
+            ui.add_space(4.0);
+
+            Grid::new("ram_purge").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
+                for (label, tip, mask) in PURGE_ACTIONS {
+                    let response = ui.add(colored_button(label, PURPLE)).on_hover_text(*tip);
+                    if response.clicked() {
+                        app.request_clean_mask(*mask);
+                    }
+                }
+            });
+
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if ui
+                    .add(colored_button("Clean cache + memory (everything)", GREEN))
+                    .clicked()
+                {
+                    app.request_clean_mask(REDUCT_MASK_ALL);
+                }
+                if ui.add(colored_button("Smart clean", CYAN)).clicked() {
+                    app.smart_clean();
+                }
+            });
+
+            ui.add_space(10.0);
+            let result_text = app
+                .last_result
+                .as_ref()
+                .map(|r| r.summary())
+                .unwrap_or_else(|| "No purge performed yet".to_string());
+            ui.label(RichText::new(result_text).color(col(MUTED)).size(11.0));
+        });
+}
+
 fn dialogs(app: &mut MemReductApp, ctx: &Context) {
     if let Some(pid) = app.confirm_end {
         let mut open = true;
@@ -791,6 +1608,128 @@ fn dialogs(app: &mut MemReductApp, ctx: &Context) {
             });
         if !open {
             app.confirm_end = None;
+        }
+    }
+
+    if let Some(pid) = app.cpu_confirm_end {
+        let mut open = true;
+        Window::new("End process")
+            .collapsible(false)
+            .resizable(false)
+            .open(&mut open)
+            .show(ctx, |ui| {
+                ui.label(format!("Terminate PID {}? Unsaved data may be lost.", pid));
+                ui.horizontal(|ui| {
+                    if ui.add(colored_button("Confirm", RED)).clicked() {
+                        app.spawn_action(pid, ProcessAction::Terminate);
+                        app.cpu_confirm_end = None;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        app.cpu_confirm_end = None;
+                    }
+                });
+            });
+        if !open {
+            app.cpu_confirm_end = None;
+        }
+    }
+
+    if app.process_full_view {
+        let mut open = true;
+        Window::new("Process manager - full view")
+            .open(&mut open)
+            .default_size((1500.0, 900.0))
+            .min_size((900.0, 520.0))
+            .show(ctx, |ui| {
+                process_content(app, ui, "cpu_processes_full", true);
+            });
+        if !open {
+            app.process_full_view = false;
+        }
+    }
+
+    if let Some(pid) = app.efficiency_target {
+        let mut open = true;
+        let name = app
+            .cpu
+            .processes
+            .iter()
+            .find(|p| p.pid == pid)
+            .map(|p| p.name.clone())
+            .unwrap_or_default();
+        let before = app.efficiency_before;
+        let preview_power = app.efficiency_set_power;
+        let preview_power_on = app.efficiency_power_on;
+        let preview_io = app.efficiency_set_io;
+        let preview_io_low = app.efficiency_io_low;
+
+        let power_before = match before {
+            Some(state) if state.available => {
+                if state.power_throttled { "Limited" } else { "Normal" }
+            }
+            _ => "Unknown",
+        };
+        let io_before = match before {
+            Some(state) if state.available => cpu::io_priority_name(state.io_priority),
+            _ => "Unknown",
+        };
+
+        Window::new(format!("Efficiency settings - {} ({})", name, pid))
+            .collapsible(false)
+            .resizable(false)
+            .open(&mut open)
+            .show(ctx, |ui| {
+                ui.label(RichText::new("Preview - select exactly what to change:").strong());
+                ui.add_space(4.0);
+                ui.checkbox(&mut app.efficiency_set_power, "CPU boost (power throttling)");
+                let power_after = if preview_power {
+                    if preview_power_on { "Limited (efficiency mode)" } else { "Normal" }
+                } else {
+                    "Unchanged"
+                };
+                ui.label(
+                    RichText::new(format!("    {}  ->  {}", power_before, power_after))
+                        .color(col(MUTED)),
+                );
+                ui.checkbox(&mut app.efficiency_set_io, "Disk / I/O priority");
+                let io_after = if preview_io {
+                    if preview_io_low { "Low" } else { "Normal" }
+                } else {
+                    "Unchanged"
+                };
+                ui.label(
+                    RichText::new(format!("    {}  ->  {}", io_before, io_after))
+                        .color(col(MUTED)),
+                );
+                ui.add_space(8.0);
+                ui.label(
+                    RichText::new(
+                        "Both changes are reversible with the Restore button. Requires Windows 10 1809+.",
+                    )
+                    .color(col(MUTED))
+                    .size(11.0),
+                );
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui.add(colored_button("Apply", GREEN)).clicked() {
+                        app.spawn_action(
+                            pid,
+                            ProcessAction::Efficiency(cpu::EfficiencyConfig {
+                                set_power: app.efficiency_set_power,
+                                power_on: app.efficiency_power_on,
+                                set_io: app.efficiency_set_io,
+                                io_low: app.efficiency_io_low,
+                            }),
+                        );
+                        app.efficiency_target = None;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        app.efficiency_target = None;
+                    }
+                });
+            });
+        if !open {
+            app.efficiency_target = None;
         }
     }
 
@@ -838,6 +1777,10 @@ impl eframe::App for MemReductApp {
                         gpu_panel(self, &mut columns[1]);
                     });
                     ui.add_space(12.0);
+                    rammap_panel(self, ui);
+                    ui.add_space(12.0);
+                    process_panel(self, ui);
+                    ui.add_space(12.0);
                     if let Some((message, at)) = &self.toast {
                         if at.elapsed() < Duration::from_secs(3) {
                             ui.label(RichText::new(message.clone()).color(col(GREEN)).strong());
@@ -846,6 +1789,18 @@ impl eframe::App for MemReductApp {
                         }
                     }
                     ui.add_space(8.0);
+                    ui.separator();
+                    ui.label(
+                        RichText::new(format!(
+                            "Uptime {}  ·  CPU/process data {}  ·  memory lists {}",
+                            uptime_string(),
+                            self.cpu.updated,
+                            self.ram.updated
+                        ))
+                        .color(col(MUTED))
+                        .size(10.0),
+                    );
+                    ui.add_space(4.0);
                 });
             });
 

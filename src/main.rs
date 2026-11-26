@@ -6,9 +6,11 @@
 mod app;
 mod clean;
 mod config;
+mod cpu;
 mod ffi;
 mod gpu;
 mod memory;
+mod rammap;
 mod tray;
 mod util;
 
@@ -22,7 +24,7 @@ use clean::{
 use config::Config;
 use util::{format_bytes, unix_seconds};
 
-const VERSION: &str = "0.2.0";
+const VERSION: &str = "0.3.0";
 
 fn print_status() {
     let info = memory::get_memory_info();
@@ -77,7 +79,7 @@ fn run_clean(mask: u32, verbose: bool) -> i32 {
     if !is_elevated() {
         eprintln!("Warning: not running as administrator - cleaning may fail without privileges.");
     }
-    let result = clean_memory(mask, CleanSource::Cmdline);
+    let result = clean_memory(mask, CleanSource::Cmdline, &[]);
     print_result(&result, verbose);
     0
 }
@@ -112,7 +114,7 @@ fn run_monitor(config: &mut Config, threshold: u32, interval_minutes: u32) -> i3
         if threshold_due || interval_due {
             println!();
             let mask = config.effective_auto_mask();
-            let result = clean_memory(mask, CleanSource::Auto);
+            let result = clean_memory(mask, CleanSource::Auto, &[]);
             print_result(&result, false);
             config.set_u64("StatisticLastReduct", unix_seconds());
             let _ = config.save();
@@ -120,6 +122,105 @@ fn run_monitor(config: &mut Config, threshold: u32, interval_minutes: u32) -> i3
 
         thread::sleep(Duration::from_millis(1000));
     }
+}
+
+fn fit(text: &str, width: usize) -> String {
+    if text.chars().count() <= width {
+        format!("{:<width$}", text, width = width)
+    } else {
+        text.chars().take(width.saturating_sub(1)).collect::<String>() + "…"
+    }
+}
+
+fn print_processes(top: usize) -> i32 {
+    let mut collector = cpu::CpuCollector::new();
+    collector.collect(); // prime the counters
+    thread::sleep(Duration::from_millis(1000));
+    let snapshot = collector.collect();
+
+    println!(
+        "CPU: {:.1}% across {} logical processors",
+        snapshot.total, snapshot.core_count
+    );
+    println!(
+        "Per core: {}",
+        snapshot
+            .core_loads
+            .iter()
+            .map(|load| format!("{:.0}%", load))
+            .collect::<Vec<_>>()
+            .join(" ")
+    );
+    println!(
+        "{:<8} {:<26} {:>7} {:>12} {:>12} {:>7} {:>8} {}",
+        "PID", "PROCESS", "CPU%", "WORKING SET", "PRIVATE", "THREADS", "HANDLES", "PRIORITY"
+    );
+    let mut rows = snapshot.processes;
+    rows.sort_by(|a, b| b.cpu.partial_cmp(&a.cpu).unwrap_or(std::cmp::Ordering::Equal));
+    for process in rows.iter().take(top) {
+        println!(
+            "{:<8} {} {:>7.2} {:>12} {:>12} {:>7} {:>8} {}",
+            process.pid,
+            fit(&process.name, 26),
+            process.cpu,
+            format_bytes((process.working_set_mb * 1024.0 * 1024.0) as u64),
+            format_bytes((process.private_mb * 1024.0 * 1024.0) as u64),
+            process.threads,
+            process.handles,
+            cpu::priority_name(process.priority)
+        );
+    }
+    0
+}
+
+fn print_rammap() -> i32 {
+    let snapshot = rammap::collect();
+    if !snapshot.available {
+        eprintln!("Unable to query the system memory lists (administrator rights may be required).");
+        return 1;
+    }
+
+    println!(
+        "RAMMap memory lists (page size {} bytes, updated {})",
+        snapshot.page_size, snapshot.updated
+    );
+    let rows = [
+        ("Zeroed", snapshot.zeroed),
+        ("Free", snapshot.free),
+        ("Standby (all priorities)", snapshot.standby()),
+        ("Modified", snapshot.modified),
+        ("Modified no-write", snapshot.modified_no_write),
+        ("Modified pagefile", snapshot.modified_pagefile),
+        ("Repurposed since boot", snapshot.repurposed()),
+        ("Bad pages", snapshot.bad),
+    ];
+    for (label, pages) in rows {
+        println!("  {:<26} {:>10} pages  {:>12}", label, pages, format_bytes(pages * snapshot.page_size));
+    }
+    let priorities: Vec<String> = snapshot
+        .standby_priority
+        .iter()
+        .enumerate()
+        .map(|(i, pages)| format!("P{}: {}", i, format_bytes(pages * snapshot.page_size)))
+        .collect();
+    println!("  Standby by priority: {}", priorities.join(", "));
+    0
+}
+
+fn run_purge(target: &str, verbose: bool) -> i32 {
+    let Some(mask) = rammap::mask_for(target) else {
+        eprintln!(
+            "Unknown purge target '{}'. Use: working, modified, standby, low, cache, volume, all.",
+            target
+        );
+        return 1;
+    };
+    if !is_elevated() {
+        eprintln!("Warning: not running as administrator - purging may fail without privileges.");
+    }
+    let result = rammap::purge(mask);
+    print_result(&result, verbose);
+    0
 }
 
 fn print_help() {
@@ -133,6 +234,9 @@ fn print_help() {
     println!("  clean                   Clean the default memory regions");
     println!("  clean --full            Clean all memory regions");
     println!("  monitor                 Continuously monitor and auto-clean");
+    println!("  processes               Show top processes by CPU usage");
+    println!("  rammap                  Show the memory-list breakdown (RAMMap style)");
+    println!("  purge <target>          Purge one memory list (see targets below)");
     println!("  help                    Show this help");
     println!();
     println!("Options:");
@@ -140,7 +244,10 @@ fn print_help() {
     println!("  --allow-freezes         Include standby/modified lists");
     println!("  --threshold <pct>       Auto-clean threshold for monitor");
     println!("  --interval <min>        Minimum minutes between auto-cleans");
+    println!("  --top <n>               Number of processes to print (default 20)");
     println!("  -v, --verbose           Show detailed NTSTATUS of every operation");
+    println!();
+    println!("Purge targets: working, modified, standby, low, cache, volume, all");
 }
 
 fn main() {
@@ -195,6 +302,25 @@ fn main() {
                 .and_then(|s| s.parse::<u32>().ok())
                 .unwrap_or_else(|| config.auto_interval());
             std::process::exit(run_monitor(&mut config, threshold, interval));
+        }
+
+        "processes" | "-processes" | "ps" => {
+            let top = args
+                .iter()
+                .position(|a| a == "--top")
+                .and_then(|p| args.get(p + 1))
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(20);
+            std::process::exit(print_processes(top));
+        }
+
+        "rammap" | "-rammap" => {
+            std::process::exit(print_rammap());
+        }
+
+        "purge" | "-purge" => {
+            let target = args.get(1).map(String::as_str).unwrap_or("all");
+            std::process::exit(run_purge(target, verbose));
         }
 
         "tray" | "-tray" => {

@@ -24,6 +24,24 @@ pub fn unix_seconds() -> u64 {
         .unwrap_or(0)
 }
 
+/// System uptime as `Xd HH:MM:SS`.
+pub fn uptime_string() -> String {
+    let seconds = unsafe { crate::ffi::GetTickCount64() } / 1000;
+    format!(
+        "{}d {:02}:{:02}:{:02}",
+        seconds / 86_400,
+        (seconds / 3600) % 24,
+        (seconds / 60) % 60,
+        seconds % 60
+    )
+}
+
+/// Current local time as `HH:MM:SS`, used for live snapshot timestamps.
+pub fn clock_string() -> String {
+    let secs = unix_seconds() % 86_400;
+    format!("{:02}:{:02}:{:02}", secs / 3600, (secs / 60) % 60, secs % 60)
+}
+
 /// Human readable byte size, mirroring `_r_format_bytesize64`.
 pub fn format_bytes(bytes: u64) -> String {
     const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];

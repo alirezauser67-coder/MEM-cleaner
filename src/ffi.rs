@@ -131,6 +131,119 @@ pub struct MEMORY_COMBINE_INFORMATION_EX {
     pub Flags: u32,
 }
 
+/// `SYSTEM_MEMORY_LIST_INFORMATION` - page counts for every memory list,
+/// queried with `NtQuerySystemInformation(SystemMemoryListInformation)`.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct SYSTEM_MEMORY_LIST_INFORMATION {
+    pub ZeroPageCount: usize,
+    pub FreePageCount: usize,
+    pub ModifiedPageCount: usize,
+    pub ModifiedNoWritePageCount: usize,
+    pub BadPageCount: usize,
+    pub PageCountByPriority: [usize; 8],
+    pub RepurposedPagesByPriority: [usize; 8],
+    pub ModifiedPageCountPageFile: usize,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct FILETIME {
+    pub dwLowDateTime: u32,
+    pub dwHighDateTime: u32,
+}
+
+impl FILETIME {
+    #[inline]
+    pub fn as_u64(self) -> u64 {
+        ((self.dwHighDateTime as u64) << 32) | self.dwLowDateTime as u64
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PROCESSENTRY32W {
+    pub dwSize: u32,
+    pub cntUsage: u32,
+    pub th32ProcessID: u32,
+    pub th32DefaultHeapID: usize,
+    pub th32ModuleID: u32,
+    pub cntThreads: u32,
+    pub th32ParentProcessID: u32,
+    pub pcPriClassBase: i32,
+    pub dwFlags: u32,
+    pub szExeFile: [u16; 260],
+}
+
+impl Default for PROCESSENTRY32W {
+    fn default() -> Self {
+        unsafe { std::mem::zeroed() }
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct PROCESS_MEMORY_COUNTERS {
+    pub cb: u32,
+    pub PageFaultCount: u32,
+    pub PeakWorkingSetSize: usize,
+    pub WorkingSetSize: usize,
+    pub QuotaPeakPagedPoolUsage: usize,
+    pub QuotaPagedPoolUsage: usize,
+    pub QuotaPeakNonPagedPoolUsage: usize,
+    pub QuotaNonPagedPoolUsage: usize,
+    pub PagefileUsage: usize,
+    pub PeakPagefileUsage: usize,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION {
+    pub IdleTime: i64,
+    pub KernelTime: i64,
+    pub UserTime: i64,
+    pub DpcTime: i64,
+    pub InterruptTime: i64,
+    pub InterruptCount: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct SYSTEM_POWER_STATUS {
+    pub ACLineStatus: u8,
+    pub BatteryFlag: u8,
+    pub BatteryLifePercent: u8,
+    pub Reserved1: u8,
+    pub BatteryLifeTime: u32,
+    pub BatteryFullLifeTime: u32,
+}
+
+/// `POWER_THROTTLING_PROCESS_STATE` - the data behind Windows 11
+/// "Efficiency mode".
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct POWER_THROTTLING_PROCESS_STATE {
+    pub Version: u32,
+    pub ControlMask: u32,
+    pub StateMask: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct SYSTEM_INFO {
+    pub wProcessorArchitecture: u16,
+    pub wReserved: u16,
+    pub dwPageSize: u32,
+    pub lpMinimumApplicationAddress: *mut c_void,
+    pub lpMaximumApplicationAddress: *mut c_void,
+    pub dwActiveProcessorMask: usize,
+    pub dwNumberOfProcessors: u32,
+    pub dwProcessorType: u32,
+    pub dwAllocationGranularity: u32,
+    pub wProcessorLevel: u16,
+    pub wProcessorRevision: u16,
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 pub struct LUID {
@@ -212,6 +325,7 @@ impl Default for RTL_OSVERSIONINFOW {
 
 // SYSTEM_INFORMATION_CLASS values
 pub const SystemBasicInformation: u32 = 0;
+pub const SystemProcessorPerformanceInformation: u32 = 8;
 pub const SystemPerformanceInformation: u32 = 2;
 pub const SystemFileCacheInformation: u32 = 21;
 pub const SystemMemoryListInformation: u32 = 80;
@@ -224,6 +338,36 @@ pub const MemoryEmptyWorkingSets: i32 = 2;
 pub const MemoryFlushModifiedList: i32 = 3;
 pub const MemoryPurgeStandbyList: i32 = 4;
 pub const MemoryPurgeLowPriorityStandbyList: i32 = 5;
+
+// Toolhelp process snapshot
+pub const TH32CS_SNAPPROCESS: u32 = 0x0000_0002;
+
+// Process access rights
+pub const PROCESS_TERMINATE: u32 = 0x0000_0001;
+pub const PROCESS_VM_READ: u32 = 0x0000_0010;
+pub const PROCESS_SET_INFORMATION: u32 = 0x0000_0200;
+pub const PROCESS_SET_QUOTA: u32 = 0x0000_0100;
+pub const PROCESS_QUERY_INFORMATION: u32 = 0x0000_0400;
+pub const PROCESS_SUSPEND_RESUME: u32 = 0x0000_0800;
+pub const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x0000_1000;
+
+// Process priority classes
+pub const IDLE_PRIORITY_CLASS: u32 = 0x0000_0040;
+pub const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x0000_4000;
+pub const NORMAL_PRIORITY_CLASS: u32 = 0x0000_0020;
+pub const ABOVE_NORMAL_PRIORITY_CLASS: u32 = 0x0000_8000;
+pub const HIGH_PRIORITY_CLASS: u32 = 0x0000_0080;
+pub const REALTIME_PRIORITY_CLASS: u32 = 0x0000_0100;
+
+pub const ALL_PROCESSOR_GROUPS: u16 = 0xffff;
+
+// PROCESSINFOCLASS values used for efficiency mode / I/O priority
+pub const ProcessIoPriority: u32 = 33;
+pub const ProcessPowerThrottling: u32 = 77;
+pub const PROCESS_POWER_THROTTLING_CURRENT_VERSION: u32 = 1;
+pub const PROCESS_POWER_THROTTLING_EXECUTION_SPEED: u32 = 0x1;
+pub const IO_PRIORITY_LOW: u32 = 1;
+pub const IO_PRIORITY_NORMAL: u32 = 2;
 
 // Token / privilege
 pub const TOKEN_QUERY: u32 = 0x0008;
@@ -408,6 +552,53 @@ extern "system" {
     pub fn GetTickCount64() -> u64;
     pub fn Sleep(dwMilliseconds: u32);
     pub fn GetLastError() -> u32;
+    pub fn GetSystemPowerStatus(lpSystemPowerStatus: *mut SYSTEM_POWER_STATUS) -> BOOL;
+
+    // Process enumeration / accounting / control
+    pub fn CreateToolhelp32Snapshot(dwFlags: u32, th32ProcessID: u32) -> HANDLE;
+    pub fn Process32FirstW(hSnapshot: HANDLE, lppe: *mut PROCESSENTRY32W) -> BOOL;
+    pub fn Process32NextW(hSnapshot: HANDLE, lppe: *mut PROCESSENTRY32W) -> BOOL;
+    pub fn GetSystemTimes(
+        lpIdleTime: *mut FILETIME,
+        lpKernelTime: *mut FILETIME,
+        lpUserTime: *mut FILETIME,
+    ) -> BOOL;
+    pub fn GetSystemInfo(lpSystemInfo: *mut SYSTEM_INFO);
+    pub fn GetActiveProcessorCount(GroupNumber: u16) -> u32;
+    pub fn OpenProcess(dwDesiredAccess: u32, bInheritHandle: BOOL, dwProcessId: u32) -> HANDLE;
+    pub fn TerminateProcess(hProcess: HANDLE, uExitCode: u32) -> BOOL;
+    pub fn GetProcessTimes(
+        hProcess: HANDLE,
+        lpCreationTime: *mut FILETIME,
+        lpExitTime: *mut FILETIME,
+        lpKernelTime: *mut FILETIME,
+        lpUserTime: *mut FILETIME,
+    ) -> BOOL;
+    pub fn GetPriorityClass(hProcess: HANDLE) -> u32;
+    pub fn SetPriorityClass(hProcess: HANDLE, dwPriorityClass: u32) -> BOOL;
+    pub fn GetProcessAffinityMask(
+        hProcess: HANDLE,
+        lpProcessAffinityMask: *mut usize,
+        lpSystemAffinityMask: *mut usize,
+    ) -> BOOL;
+    pub fn SetProcessAffinityMask(hProcess: HANDLE, dwProcessAffinityMask: usize) -> BOOL;
+    pub fn GetProcessHandleCount(hProcess: HANDLE, pdwHandleCount: *mut u32) -> BOOL;
+    pub fn SetProcessInformation(
+        hProcess: HANDLE,
+        ProcessInformationClass: u32,
+        ProcessInformation: *mut c_void,
+        ProcessInformationSize: u32,
+    ) -> BOOL;
+}
+
+#[link(name = "psapi")]
+extern "system" {
+    pub fn EmptyWorkingSet(hProcess: HANDLE) -> BOOL;
+    pub fn GetProcessMemoryInfo(
+        Process: HANDLE,
+        ppsmemCounters: *mut PROCESS_MEMORY_COUNTERS,
+        cb: u32,
+    ) -> BOOL;
 }
 
 #[link(name = "ntdll")]
@@ -424,6 +615,15 @@ extern "system" {
         ReturnLength: *mut u32,
     ) -> i32;
     pub fn RtlGetVersion(lpVersionInformation: *mut RTL_OSVERSIONINFOW) -> i32;
+    pub fn NtSuspendProcess(ProcessHandle: HANDLE) -> i32;
+    pub fn NtResumeProcess(ProcessHandle: HANDLE) -> i32;
+    pub fn NtQueryInformationProcess(
+        ProcessHandle: HANDLE,
+        ProcessInformationClass: u32,
+        ProcessInformation: *mut c_void,
+        ProcessInformationLength: u32,
+        ReturnLength: *mut u32,
+    ) -> i32;
 }
 
 #[link(name = "user32")]

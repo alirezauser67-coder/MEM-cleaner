@@ -209,6 +209,29 @@ impl Config {
         }
     }
 
+    /// Process names skipped when trimming working sets (WinMemClean style).
+    pub fn clean_excludes(&self) -> Vec<String> {
+        self.value("CleanExcludeList")
+            .unwrap_or("")
+            .split([',', ';'])
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect()
+    }
+
+    pub fn set_clean_excludes(&mut self, list: &[String]) {
+        self.set("CleanExcludeList", &list.join(","));
+    }
+
+    pub fn auto_standby_enable(&self) -> bool {
+        self.get_bool("AutoStandbyEnable", false)
+    }
+
+    pub fn auto_standby_threshold_mb(&self) -> u32 {
+        self.get_u32("AutoStandbyThresholdMB", 256).clamp(16, 65_536)
+    }
+
     /// Freeze-producing lists are excluded from automatic cleaning unless the
     /// user explicitly allows them (same rule as the original application).
     pub fn effective_auto_mask(&self) -> u32 {
